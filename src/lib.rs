@@ -13,19 +13,33 @@
 //! 4. Avoid accessing content that is not current, or via non-canonical URLs:
 //! do not crawl the site using the oldId or curid parameters, and only use the /wiki/Title format URLs.
 
-use reqwest::blocking::{Client, ClientBuilder, Request, Response};
+mod crawler;
+mod langraph;
 
-const USER_AGENT: &str = "PLFTBot/0.1 (https://github.com/brian-gavin/pl-family-tree/; bgavin1996@gmail.com) pl-family-tree/0.1 reqwest/0.13.4";
+use crate::{crawler::Crawler, langraph::Language};
 
-/// creates a wikipedia-friendly client.
-pub fn client() -> reqwest::Result<Client> {
-    ClientBuilder::new()
-        .user_agent(USER_AGENT)
-        .gzip(true)
-        .build()
-}
-
-/// executes a request, but respectfully abides the 429 TooManyRequests status code.
-pub fn execute(client: &Client, req: Request) -> reqwest::Result<Response> {
-    client.execute(req)
+pub fn demo(name: &str, href: &str) {
+    let lang = Language::new(name.to_string(), href.to_string());
+    let crawler = Crawler::new().expect("error creating client");
+    let lang_influences = crawler.fetch(lang).expect("error fetching lang influences");
+    println!("INFLUENCED BY:");
+    println!(
+        "   {}",
+        lang_influences
+            .influenced_by()
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("INFLUENCED:");
+    println!(
+        "   {}",
+        lang_influences
+            .influenced()
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
