@@ -1,13 +1,17 @@
 use reqwest::blocking::{Client, ClientBuilder, Request, Response};
 use scraper::{Element, ElementRef, Html, Selector};
 
-use crate::langraph::{Language, LanguageInfluences};
+use crate::{
+    langraph::{Language, LanguageInfluences},
+    token_bucket::TokenBucket,
+};
 
 const USER_AGENT: &str = "PLFTBot/0.1 (https://github.com/brian-gavin/pl-family-tree/; bgavin1996@gmail.com) pl-family-tree/0.1 reqwest/0.13.4";
 const WIKI_URL: &str = "https://en.wikipedia.org";
 
 pub struct Crawler {
     client: Client,
+    token_bucket: TokenBucket,
 }
 
 fn url(href: &str) -> String {
@@ -17,7 +21,10 @@ fn url(href: &str) -> String {
 impl Crawler {
     pub fn new() -> reqwest::Result<Crawler> {
         let client = ClientBuilder::new().user_agent(USER_AGENT).build()?;
-        Ok(Crawler { client })
+        Ok(Crawler {
+            client,
+            token_bucket: TokenBucket::new(10),
+        })
     }
 
     pub fn fetch(&self, lang: Language) -> reqwest::Result<LanguageInfluences> {
@@ -44,6 +51,7 @@ impl Crawler {
     }
 
     fn execute(&self, req: Request) -> reqwest::Result<Response> {
+        self.token_bucket.consume_token();
         self.client.execute(req)
     }
 }

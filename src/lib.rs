@@ -15,31 +15,9 @@
 
 mod crawler;
 mod langraph;
+mod token_bucket;
 
-use crate::{crawler::Crawler, langraph::Language};
-
-pub fn demo(name: &str, href: &str) {
-    let lang = Language::new(name.to_string(), href.to_string());
-    let crawler = Crawler::new().expect("error creating client");
-    let lang_influences = crawler.fetch(lang).expect("error fetching lang influences");
-    println!("INFLUENCED BY:");
-    println!(
-        "   {}",
-        lang_influences
-            .influenced_by()
-            .iter()
-            .map(|l| l.name())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!("INFLUENCED:");
-    println!(
-        "   {}",
-        lang_influences
-            .influenced()
-            .iter()
-            .map(|l| l.name())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-}
+pub use crate::{
+    crawler::Crawler,
+    langraph::{Language, LanguageInfluences},
+};

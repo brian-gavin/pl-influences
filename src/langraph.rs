@@ -19,7 +19,7 @@ pub struct LanguageInfluences {
 }
 
 impl Language {
-    pub(crate) fn new(name: String, href: String) -> Language {
+    pub fn new(name: String, href: String) -> Language {
         Language { name, href }
     }
 
@@ -35,11 +35,11 @@ impl Language {
         })
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub(crate) fn href(&self) -> &str {
+    pub fn href(&self) -> &str {
         &self.href
     }
 }
@@ -57,11 +57,11 @@ impl LanguageInfluences {
         }
     }
 
-    pub(crate) fn influenced_by(&self) -> &[Language] {
+    pub fn influenced_by(&self) -> &[Language] {
         &self.influenced_by
     }
 
-    pub(crate) fn influenced(&self) -> &[Language] {
+    pub fn influenced(&self) -> &[Language] {
         &self.influenced
     }
 }
