@@ -75,10 +75,9 @@ impl Tokens {
 
     fn consume(&self) {
         let mut tokens = self.tokens.lock().expect("poison");
-        tokens = self
-            .tokens_cvar
-            .wait_while(tokens, |tokens| *tokens == 0)
-            .expect("poison");
+        while *tokens == 0 {
+            tokens = self.tokens_cvar.wait(tokens).expect("poison");
+        }
         *tokens -= 1;
     }
 }

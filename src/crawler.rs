@@ -1,15 +1,73 @@
+//! Crawler obeys the Wikipedia website bot rules, per: https://wikitech.wikimedia.org/wiki/Robot_policy
+//!
+//! General rules:
+//!
+//! 1. Always crawl the website via the /wiki/Article_name URLs, with no query parameters.
+//! This will ensure that if the content is CDN-cached, you’ll get a faster response allowing you to
+//! crawl the site faster and more efficiently.
+//!
+//! 2. If you're making read requests, do not emulate a browser - do not store cookies or execute javascript,
+//! unless you're not crawling the sites at high volume (so, more than 5 requests per second).
+//!
+//! 3. Assuming you are following all of our best practices ideally, still ensure that the maximum concurrent
+//! number of requests is fewer than 10 overall, and keep the average requests per second below 20.
+//!
+//! 4. Avoid accessing content that is not current, or via non-canonical URLs:
+//! do not crawl the site using the oldId or curid parameters, and only use the /wiki/Title format URLs.
+//!
+//! Website rules:
+//!
+//! 1. Always crawl the website via the /wiki/Article_name URLs, with no query parameters.
+//! This will ensure that if the content is CDN-cached, you’ll get a faster response allowing you to crawl
+//! the site faster and more efficiently.
+//!
+//! 2. If you're making read requests, do not emulate a browser - do not store cookies or execute javascript,
+//! unless you're not crawling the sites at high volume (so, more than 5 requests per second).
+//!
+//! 3. Assuming you are following all of our best practices ideally, still ensure that the maximum concurrent
+//! number of requests is fewer than 10 overall, and keep the average requests per second below 20.
+//!
+//! 4. Avoid accessing content that is not current, or via non-canonical URLs: do not crawl the site using the
+//! oldId or curid parameters, and only use the /wiki/Title format URLs.
+
+use std::{
+    iter,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
+};
+
+use log::{debug, info};
 use reqwest::blocking::{Client, ClientBuilder, Request, Response};
 use scraper::{Element, ElementRef, Html, Selector};
+use threadpool::ThreadPool;
 
 use crate::{
-    langraph::{Language, LanguageInfluences},
+    langraph::{LangSet, Language, LanguageInfluences},
+    pretty_print,
     token_bucket::TokenBucket,
 };
 
 const USER_AGENT: &str = "PLFTBot/0.1 (https://github.com/brian-gavin/pl-family-tree/; bgavin1996@gmail.com) pl-family-tree/0.1 reqwest/0.13.4";
 const WIKI_URL: &str = "https://en.wikipedia.org";
+/// This size obeys Website Rule 3 by keeping average requests per second below 20.
+const TOKEN_BUCKET_SIZE: u32 = 20;
+/// This size obeys Website Rule 3 by keeping concurrent requests below 10.
+const THREAD_POOL_SIZE: usize = 10;
 
 pub struct Crawler {
+    pool: ThreadPool,
+    client: Arc<CrawlerClient>,
+    crawled: LangSet,
+
+    // limit is used for a debugging mode, to spawn a crawler that only crawls limit times.
+    limit: Option<usize>,
+    count: Arc<AtomicUsize>,
+}
+
+struct CrawlerClient {
     client: Client,
     token_bucket: TokenBucket,
 }
@@ -20,17 +78,94 @@ fn url(href: &str) -> String {
 
 impl Crawler {
     pub fn new() -> reqwest::Result<Crawler> {
+        Crawler::make(None)
+    }
+
+    pub fn new_with_limit(limit: usize) -> reqwest::Result<Crawler> {
+        Crawler::make(Some(limit))
+    }
+
+    fn make(limit: Option<usize>) -> reqwest::Result<Crawler> {
         let client = ClientBuilder::new().user_agent(USER_AGENT).build()?;
         Ok(Crawler {
-            client,
-            token_bucket: TokenBucket::new(10),
+            pool: ThreadPool::new(THREAD_POOL_SIZE),
+            client: Arc::new(CrawlerClient {
+                client,
+                token_bucket: TokenBucket::new(TOKEN_BUCKET_SIZE),
+            }),
+            crawled: LangSet::new(),
+            limit,
+            count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    pub fn fetch(&self, lang: Language) -> reqwest::Result<LanguageInfluences> {
-        let req = self.client.get(url(lang.href())).build()?;
-        let text = self.execute(req)?.text()?;
-        let doc = Html::parse_document(&text);
+    pub fn start_with_root(&mut self, lang: Language) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(lang).unwrap();
+        for lang in rx.iter() {
+            info!("rx: {}", lang.href());
+            if limit_reached(self.limit, self.count.load(SeqCst)) {
+                info!("main thread exiting: limit reached.");
+                return;
+            }
+            if self.crawled.contains(&lang) {
+                debug!("skip {}", lang.href());
+                continue;
+            }
+            self.crawled.insert(lang.clone());
+            self.spawn_worker(lang, tx.clone());
+        }
+    }
+
+    fn spawn_worker(&self, lang: Language, tx: mpsc::Sender<Language>) {
+        let c = self.client.clone();
+        let count = self.count.clone();
+        let limit = self.limit;
+        self.pool.execute(move || {
+            debug!("spawn a thread for {}", lang.href());
+            if limit_reached(limit, count.load(SeqCst)) {
+                info!("worker exiting: limit reached.");
+                return;
+            }
+            if let Ok(influences) = c.fetch(&lang) {
+                pretty_print(std::io::stdout().lock(), &lang, &influences).unwrap();
+                if limit_reached(limit, count.fetch_add(1, SeqCst)) {
+                    info!("worker exiting: limit reached.");
+                    return;
+                }
+                for lang in iter::chain(
+                    influences.influenced.into_iter(),
+                    influences.influenced_by.into_iter(),
+                ) {
+                    debug!("fetcher: send {}", lang.href());
+                    if let Err(e) = tx.send(lang) {
+                        info!("crawler worker exiting: send failed: {}", e);
+                        return;
+                    };
+                }
+            }
+        });
+    }
+
+    pub fn fetch(&self, lang: &Language) -> reqwest::Result<LanguageInfluences> {
+        self.client.fetch(lang)
+    }
+}
+
+impl Drop for Crawler {
+    fn drop(&mut self) {
+        self.pool.join();
+    }
+}
+
+impl CrawlerClient {
+    fn fetch(&self, lang: &Language) -> reqwest::Result<LanguageInfluences> {
+        let url = url(lang.href());
+        debug!("fetching {}", url);
+        let req = self.client.get(&url).build()?;
+        let res = self.execute(req)?;
+        debug!("res {}: {:?}", url, res);
+        let doc = Html::parse_document(&res.text()?);
 
         let sel_th = Selector::parse(".infobox-header").expect("error parsing selector");
         let sel = Selector::parse("a").expect("error parsing selector");
@@ -47,7 +182,10 @@ impl Crawler {
             .and_then(|th| select_languages_from_th(&sel, th))
             .unwrap_or_default();
 
-        Ok(LanguageInfluences::new(lang, influenced_by, influenced))
+        Ok(LanguageInfluences {
+            influenced_by,
+            influenced,
+        })
     }
 
     fn execute(&self, req: Request) -> reqwest::Result<Response> {
@@ -71,4 +209,9 @@ fn select_languages_from_th(sel: &Selector, th: ElementRef<'_>) -> Option<Vec<La
         .and_then(|el| el.next_sibling_element())
         .map(|el| el.select(&sel).filter_map(|el| Language::new_element(el)))
         .map(|it| it.collect::<Vec<_>>())
+}
+
+/// returns true if limit = Some(x) and count >= x.
+fn limit_reached(limit: Option<usize>, count: usize) -> bool {
+    limit.map(|limit| count.ge(&limit)).unwrap_or(false)
 }

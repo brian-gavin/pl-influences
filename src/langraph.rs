@@ -4,7 +4,7 @@ use scraper::ElementRef;
 
 pub type LangSet = HashSet<Language>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Language {
     name: String,
     href: String,
@@ -13,9 +13,8 @@ pub struct Language {
 
 #[derive(Debug)]
 pub struct LanguageInfluences {
-    lang: Language,
-    influenced_by: Vec<Language>,
-    influenced: Vec<Language>,
+    pub(crate) influenced_by: Vec<Language>,
+    pub(crate) influenced: Vec<Language>,
 }
 
 impl Language {
@@ -45,18 +44,6 @@ impl Language {
 }
 
 impl LanguageInfluences {
-    pub(crate) fn new(
-        lang: Language,
-        influenced_by: Vec<Language>,
-        influenced: Vec<Language>,
-    ) -> LanguageInfluences {
-        LanguageInfluences {
-            lang,
-            influenced_by,
-            influenced,
-        }
-    }
-
     pub fn influenced_by(&self) -> &[Language] {
         &self.influenced_by
     }
@@ -64,4 +51,45 @@ impl LanguageInfluences {
     pub fn influenced(&self) -> &[Language] {
         &self.influenced
     }
+}
+
+use std::io;
+
+/// pretty prints a language and its influences, in the following format:
+///
+/// ```raw
+/// Rust
+/// INFLUENCED BY:
+///    Alef, BETA, CLU, C#, C++, Cyclone, Elm, Erlang, Haskell, Hermes, Limbo, Mesa, Napier, Newsqueak, NIL, OCaml, Ruby, Sather, Scheme, Standard ML, Swift
+/// INFLUENCED:
+///    Idris, PHP, Project Verona, SPARK, Swift, V, Zig, Gleam
+/// ```
+pub fn pretty_print<W: io::Write>(
+    mut w: W,
+    lang: &Language,
+    influences: &LanguageInfluences,
+) -> io::Result<()> {
+    writeln!(w, "\n{} ({})", lang.name, lang.href)?;
+    writeln!(w, "INFLUENCED BY:")?;
+    writeln!(
+        w,
+        "   {}",
+        influences
+            .influenced_by()
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )?;
+    writeln!(w, "INFLUENCED:")?;
+    writeln!(
+        w,
+        "   {}",
+        influences
+            .influenced()
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
