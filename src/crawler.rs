@@ -40,7 +40,10 @@ use std::{
 };
 
 use log::{debug, info};
-use reqwest::blocking::{Client, ClientBuilder, Request, Response};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, ClientBuilder, Request, Response},
+};
 use scraper::{Element, ElementRef, Html, Selector};
 use threadpool::ThreadPool;
 
@@ -62,7 +65,7 @@ pub struct Crawler {
     client: Arc<CrawlerClient>,
     crawled: LangSet,
 
-    // limit is used for a debugging mode, to spawn a crawler that only crawls limit times.
+    // limit is used for a debugging mode, to spawn a crawler that only crawls a limited amount of times.
     limit: Option<usize>,
     count: Arc<AtomicUsize>,
 }
@@ -164,7 +167,7 @@ impl CrawlerClient {
         debug!("fetching {}", url);
         let req = self.client.get(&url).build()?;
         let res = self.execute(req)?;
-        debug!("res {}: {:?}", url, res);
+        debug!("res {}: {}", res.url(), res.status());
         let doc = Html::parse_document(&res.text()?);
 
         let sel_th = Selector::parse(".infobox-header").expect("error parsing selector");
@@ -189,8 +192,14 @@ impl CrawlerClient {
     }
 
     fn execute(&self, req: Request) -> reqwest::Result<Response> {
-        self.token_bucket.consume_token();
-        self.client.execute(req)
+        loop {
+            self.token_bucket.consume_token();
+            let res = self.client.execute(req)?;
+            match res.status() {
+                StatusCode::TOO_MANY_REQUESTS => todo!("got throttled. sorry!"),
+                _ => return Ok(res),
+            }
+        }
     }
 }
 
