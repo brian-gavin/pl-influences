@@ -31,7 +31,9 @@
 //! oldId or curid parameters, and only use the /wiki/Title format URLs.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    iter,
     sync::{
         Arc,
         atomic::{
@@ -43,13 +45,14 @@ use std::{
     time::Duration,
 };
 
-use log::{debug, info, warn};
+use log::{debug, info, trace, warn};
+use petgraph::graph::{DiGraph, NodeIndex};
 use scraper::{Element, ElementRef, Html, Selector};
 use threadpool::ThreadPool;
 
 use crate::{
     client::Client,
-    page::{CrawledPage, LangSet, PageRef},
+    page::{CrawledPage, PageRef},
     token_bucket::TokenBucket,
 };
 
@@ -65,7 +68,7 @@ pub struct Crawler {
     client: Arc<Client>,
 
     pending: HashSet<String>,
-    crawled: LangSet,
+    crawled: iddqd::IdHashMap<CrawledPage>,
 
     // degree_limit is used for a debugging mode, to spawn a crawler that only crawls
     // up to limit degrees away from the root page.
@@ -91,13 +94,13 @@ impl Crawler {
             pool: ThreadPool::new(THREAD_POOL_SIZE),
             client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
             pending: HashSet::new(),
-            crawled: LangSet::new(),
+            crawled: iddqd::IdHashMap::new(),
             degree_limit,
             count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    pub fn start_with_root(&mut self, root: PageRef) {
+    pub fn crawl_from(&mut self, root: PageRef) {
         self.crawl_loop(root);
         info!(
             "crawled {} pages (in {} requests).",
@@ -165,6 +168,48 @@ impl Crawler {
             .map(|limit| degree.ge(&limit))
             .unwrap_or(false)
     }
+
+    pub fn graph(&self) -> DiGraph<PageRef, ()> {
+        let mut g = DiGraph::new();
+        let mut page_to_idx: HashMap<&PageRef, Option<NodeIndex>> = HashMap::from_iter(
+            self.crawled
+                .iter()
+                .flat_map(|crawled| {
+                    iter::chain(
+                        iter::once(crawled.page_ref()),
+                        crawled
+                            .influenced()
+                            .iter()
+                            .chain(crawled.influenced_by().iter()),
+                    )
+                })
+                .map(|page| (page, None)),
+        );
+        page_to_idx.iter_mut().for_each(|(page, idx)| {
+            *idx = Some(g.add_node((*page).clone()));
+        });
+        // map the crawled page to edges in the influenced-by graph
+        // A -> B if A influnced B.
+        // So, for page A with influenced(B) and influenced_by(D),
+        // we will map to (A, B), (D, A)
+        g.extend_with_edges(self.crawled.iter().flat_map(|crawled| {
+            iter::chain(
+                crawled.influenced().iter().map(|influenced| {
+                    (
+                        page_to_idx.get(crawled.page_ref()).unwrap().unwrap(),
+                        page_to_idx.get(influenced).unwrap().unwrap(),
+                    )
+                }),
+                crawled.influenced_by().iter().map(|influenced_by| {
+                    (
+                        page_to_idx.get(influenced_by).unwrap().unwrap(),
+                        page_to_idx.get(crawled.page_ref()).unwrap().unwrap(),
+                    )
+                }),
+            )
+        }));
+        g
+    }
 }
 
 impl Drop for Crawler {
@@ -182,7 +227,7 @@ impl CrawlerWorker {
     fn work(self, tx: mpsc::Sender<CrawledPage>, page: PageRef) {
         debug!("spawn a thread for {}", page.href());
         if let Ok(crawled) = self.fetch(&page) {
-            println!("{}", &crawled);
+            trace!("fetched: {:?}", &crawled);
             self.count.fetch_add(1, SeqCst);
             if let Err(e) = tx.send(crawled) {
                 info!("crawler worker exiting: send failed: {}", e);

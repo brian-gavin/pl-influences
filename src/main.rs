@@ -1,5 +1,6 @@
 use std::env;
 
+use petgraph::dot::Dot;
 use pl_family_tree::{Crawler, PageRef};
 
 const HREF_RS: &str = "/wiki/Rust_(programming_language)";
@@ -23,7 +24,9 @@ fn main() {
         Some(limit) => {
             let mut crawler = Crawler::new_with_limit(limit).expect("error creating crawler");
             let root = PageRef::new_root("Rust".to_string(), HREF_RS.to_string());
-            crawler.start_with_root(root);
+            crawler.crawl_from(root);
+            let g = crawler.graph();
+            println!("{:?}", Dot::new(&g));
         }
         None => {
             let crawler = Crawler::new().expect("error creating client");

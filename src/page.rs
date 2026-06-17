@@ -3,7 +3,7 @@ use scraper::ElementRef;
 use std::fmt::Display;
 
 /// PageRef represents a reference to a page, parsed from <a></a> elements.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct PageRef {
     name: String,
     href: String,
@@ -42,7 +42,11 @@ impl PageRef {
     }
 }
 
-pub type LangSet = iddqd::IdHashMap<CrawledPage>;
+impl Display for PageRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.href())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CrawledPage {
@@ -62,6 +66,10 @@ impl CrawledPage {
             influenced_by,
             influenced,
         }
+    }
+
+    pub fn page_ref(&self) -> &PageRef {
+        &self.pref
     }
 
     pub fn href(&self) -> &str {
