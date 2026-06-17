@@ -31,23 +31,25 @@
 //! oldId or curid parameters, and only use the /wiki/Title format URLs.
 
 use std::{
-    iter,
+    collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicUsize,
+            Ordering::{Acquire, SeqCst},
+        },
         mpsc,
     },
     time::Duration,
 };
 
-use log::{debug, info};
+use log::{debug, info, warn};
 use scraper::{Element, ElementRef, Html, Selector};
 use threadpool::ThreadPool;
 
 use crate::{
     client::Client,
-    langraph::{Influences, LangSet, Language},
-    pretty_print,
+    page::{CrawledPage, LangSet, PageRef},
     token_bucket::TokenBucket,
 };
 
@@ -61,23 +63,14 @@ const THREAD_POOL_SIZE: usize = 10;
 pub struct Crawler {
     pool: ThreadPool,
     client: Arc<Client>,
+
+    pending: HashSet<String>,
     crawled: LangSet,
 
     // degree_limit is used for a debugging mode, to spawn a crawler that only crawls
     // up to limit degrees away from the root page.
     degree_limit: Option<usize>,
     count: Arc<AtomicUsize>,
-}
-
-struct ToCrawlPage {
-    degree: usize,
-    lang: Language,
-}
-
-struct CrawledPage {
-    degree: usize,
-    lang: Language,
-    influences: Influences,
 }
 
 fn url(href: &str) -> String {
@@ -97,23 +90,25 @@ impl Crawler {
         Ok(Crawler {
             pool: ThreadPool::new(THREAD_POOL_SIZE),
             client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
+            pending: HashSet::new(),
             crawled: LangSet::new(),
             degree_limit,
             count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    pub fn start_with_root(&mut self, root: Language) {
-        self.crawl_loop(ToCrawlPage {
-            degree: 0,
-            lang: root,
-        });
-        info!("crawled {} pages.", self.crawled.len());
+    pub fn start_with_root(&mut self, root: PageRef) {
+        self.crawl_loop(root);
+        info!(
+            "crawled {} pages (in {} requests).",
+            self.crawled.len(),
+            self.count.load(Acquire)
+        );
     }
 
-    fn crawl_loop(&mut self, root_page: ToCrawlPage) {
+    fn crawl_loop(&mut self, root_page: PageRef) {
         let (tx, rx) = mpsc::channel();
-        self.worker(tx.clone()).work(root_page);
+        self.worker().work(tx.clone(), root_page);
         loop {
             let Ok(crawled) = rx.recv_timeout(Duration::from_secs(5)) else {
                 info!("hit recv timeout. check pool is still active.");
@@ -124,43 +119,45 @@ impl Crawler {
                 info!("pool active.");
                 continue;
             };
-            self.crawled.insert(crawled.lang.clone());
-            let pages_to_crawl = iter::chain(
-                crawled.influences.influenced.into_iter(),
-                crawled.influences.influenced_by.into_iter(),
-            )
-            .map(|lang| ToCrawlPage {
-                degree: crawled.degree + 1,
-                lang,
-            });
-            for page in pages_to_crawl {
-                debug!("rx: {}", page.lang.href());
-                if self.crawled.contains(&page.lang) {
-                    debug!("skip {}: already crawled.", page.lang.href());
+            self.pending.remove(crawled.href());
+            if let Err(dup) = self.crawled.insert_unique(crawled.clone()) {
+                warn!(
+                    "received crawled page {}, but it was already in the set.",
+                    dup.new_item().href()
+                );
+            }
+            for page in crawled.pages_to_crawl() {
+                debug!("rx: {}", page.href());
+                if self.crawled.contains_key(page.href()) {
+                    debug!("skip {}: already crawled.", page.href());
                     continue;
                 }
-                if self.exceeds_limit(page.degree) {
-                    debug!("{}: degree {} past limit.", page.lang.href(), page.degree);
+                if self.pending.contains(page.href()) {
+                    debug!("skip {}: pending.", page.href());
                     continue;
                 }
-                info!("crawl: {}", page.lang.href());
-                let worker = self.worker(tx.clone());
-                self.pool.execute(move || worker.work(page))
+                if self.exceeds_limit(page.degree()) {
+                    debug!("{}: degree {} past limit.", page.href(), page.degree());
+                    continue;
+                }
+                info!("crawl: {}", page.href());
+                self.pending.insert(page.href().to_string());
+                let worker = self.worker();
+                let tx = tx.clone();
+                self.pool.execute(move || worker.work(tx, page))
             }
         }
     }
 
-    fn worker(&self, tx: mpsc::Sender<CrawledPage>) -> CrawlerWorker {
+    fn worker(&self) -> CrawlerWorker {
         CrawlerWorker {
-            tx,
             client: self.client.clone(),
             count: self.count.clone(),
         }
     }
 
-    pub fn fetch(&self, lang: &Language) -> reqwest::Result<Influences> {
-        let (tx, _) = mpsc::channel();
-        self.worker(tx).fetch(lang)
+    pub fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
+        self.worker().fetch(page)
     }
 
     fn exceeds_limit(&self, degree: usize) -> bool {
@@ -177,30 +174,25 @@ impl Drop for Crawler {
 }
 
 struct CrawlerWorker {
-    tx: mpsc::Sender<CrawledPage>,
     client: Arc<Client>,
     count: Arc<AtomicUsize>,
 }
 
 impl CrawlerWorker {
-    fn work(self, page: ToCrawlPage) {
-        debug!("spawn a thread for {}", page.lang.href());
-        if let Ok(influences) = self.fetch(&page.lang) {
-            pretty_print(std::io::stdout().lock(), &page.lang, &influences).unwrap();
+    fn work(self, tx: mpsc::Sender<CrawledPage>, page: PageRef) {
+        debug!("spawn a thread for {}", page.href());
+        if let Ok(crawled) = self.fetch(&page) {
+            println!("{}", &crawled);
             self.count.fetch_add(1, SeqCst);
-            if let Err(e) = self.tx.send(CrawledPage {
-                degree: page.degree,
-                lang: page.lang,
-                influences,
-            }) {
+            if let Err(e) = tx.send(crawled) {
                 info!("crawler worker exiting: send failed: {}", e);
                 return;
             };
         }
     }
 
-    fn fetch(&self, lang: &Language) -> reqwest::Result<Influences> {
-        let url = url(lang.href());
+    fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
+        let url = url(page.href());
         debug!("fetching {}", url);
         let req = self.client.get(&url).build()?;
         let res = self.client.execute(req)?;
@@ -212,20 +204,18 @@ impl CrawlerWorker {
 
         let mut influence_ths = select_influence_table_headers(&sel_th, &doc);
 
+        let new_page_degree = page.degree() + 1;
         let influenced_by = influence_ths
             .next()
-            .and_then(|th| select_languages_from_th(&sel, th))
+            .and_then(|th| select_page_refs_from_th(new_page_degree, &sel, th))
             .unwrap_or_default();
 
         let influenced = influence_ths
             .next()
-            .and_then(|th| select_languages_from_th(&sel, th))
+            .and_then(|th| select_page_refs_from_th(new_page_degree, &sel, th))
             .unwrap_or_default();
 
-        Ok(Influences {
-            influenced_by,
-            influenced,
-        })
+        Ok(CrawledPage::new(page.clone(), influenced_by, influenced))
     }
 }
 
@@ -239,9 +229,16 @@ fn select_influence_table_headers<'d, 's>(
     })
 }
 
-fn select_languages_from_th(sel: &Selector, th: ElementRef<'_>) -> Option<Vec<Language>> {
+fn select_page_refs_from_th(
+    new_page_degree: usize,
+    sel: &Selector,
+    th: ElementRef<'_>,
+) -> Option<Vec<PageRef>> {
     th.parent_element()
         .and_then(|el| el.next_sibling_element())
-        .map(|el| el.select(&sel).filter_map(|el| Language::new_element(el)))
+        .map(|el| {
+            el.select(&sel)
+                .filter_map(|el| PageRef::new_element(new_page_degree, el))
+        })
         .map(|it| it.collect::<Vec<_>>())
 }
