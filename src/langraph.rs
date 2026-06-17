@@ -2,8 +2,6 @@ use std::collections::HashSet;
 
 use scraper::ElementRef;
 
-pub type LangSet = HashSet<Language>;
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Language {
     name: String,
@@ -11,10 +9,16 @@ pub struct Language {
     // title: String,
 }
 
-#[derive(Debug)]
-pub struct LanguageInfluences {
+#[derive(Clone, Debug)]
+pub struct Influences {
     pub(crate) influenced_by: Vec<Language>,
     pub(crate) influenced: Vec<Language>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LanguageInfluences {
+    lang: Language,
+    influences: Influences,
 }
 
 impl Language {
@@ -43,6 +47,8 @@ impl Language {
     }
 }
 
+pub type LangSet = HashSet<Language>;
+
 use std::io;
 
 /// pretty prints a language and its influences, in the following format:
@@ -57,7 +63,7 @@ use std::io;
 pub fn pretty_print<W: io::Write>(
     mut w: W,
     lang: &Language,
-    influences: &LanguageInfluences,
+    influences: &Influences,
 ) -> io::Result<()> {
     writeln!(w, "\n{} ({})", lang.name, lang.href)?;
     writeln!(w, "INFLUENCED BY:")?;
