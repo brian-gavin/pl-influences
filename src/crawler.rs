@@ -70,11 +70,6 @@ pub struct Crawler {
     count: Arc<AtomicUsize>,
 }
 
-struct CrawlerClient {
-    client: Client,
-    token_bucket: TokenBucket,
-}
-
 fn url(href: &str) -> String {
     [WIKI_URL, href].join("")
 }
@@ -116,38 +111,15 @@ impl Crawler {
                 continue;
             }
             self.crawled.insert(lang.clone());
-            self.spawn_worker(lang, tx.clone());
+            let worker = CrawlerWorker {
+                tx: tx.clone(),
+                lang: lang,
+                client: self.client.clone(),
+                count: self.count.clone(),
+                limit: self.limit,
+            };
+            self.pool.execute(move || worker.work())
         }
-    }
-
-    fn spawn_worker(&self, lang: Language, tx: mpsc::Sender<Language>) {
-        let c = self.client.clone();
-        let count = self.count.clone();
-        let limit = self.limit;
-        self.pool.execute(move || {
-            debug!("spawn a thread for {}", lang.href());
-            if limit_reached(limit, count.load(SeqCst)) {
-                info!("worker exiting: limit reached.");
-                return;
-            }
-            if let Ok(influences) = c.fetch(&lang) {
-                pretty_print(std::io::stdout().lock(), &lang, &influences).unwrap();
-                if limit_reached(limit, count.fetch_add(1, SeqCst)) {
-                    info!("worker exiting: limit reached.");
-                    return;
-                }
-                for lang in iter::chain(
-                    influences.influenced.into_iter(),
-                    influences.influenced_by.into_iter(),
-                ) {
-                    debug!("fetcher: send {}", lang.href());
-                    if let Err(e) = tx.send(lang) {
-                        info!("crawler worker exiting: send failed: {}", e);
-                        return;
-                    };
-                }
-            }
-        });
     }
 
     pub fn fetch(&self, lang: &Language) -> reqwest::Result<LanguageInfluences> {
@@ -159,6 +131,46 @@ impl Drop for Crawler {
     fn drop(&mut self) {
         self.pool.join();
     }
+}
+
+struct CrawlerWorker {
+    tx: mpsc::Sender<Language>,
+    lang: Language,
+    client: Arc<CrawlerClient>,
+    count: Arc<AtomicUsize>,
+    limit: Option<usize>,
+}
+
+impl CrawlerWorker {
+    fn work(&self) {
+        debug!("spawn a thread for {}", self.lang.href());
+        if limit_reached(self.limit, self.count.load(SeqCst)) {
+            info!("worker exiting: limit reached.");
+            return;
+        }
+        if let Ok(influences) = self.client.fetch(&self.lang) {
+            pretty_print(std::io::stdout().lock(), &self.lang, &influences).unwrap();
+            if limit_reached(self.limit, self.count.fetch_add(1, SeqCst)) {
+                info!("worker exiting: limit reached.");
+                return;
+            }
+            for lang in iter::chain(
+                influences.influenced.into_iter(),
+                influences.influenced_by.into_iter(),
+            ) {
+                debug!("fetcher: send {}", lang.href());
+                if let Err(e) = self.tx.send(lang) {
+                    info!("crawler worker exiting: send failed: {}", e);
+                    return;
+                };
+            }
+        }
+    }
+}
+
+struct CrawlerClient {
+    client: Client,
+    token_bucket: TokenBucket,
 }
 
 impl CrawlerClient {

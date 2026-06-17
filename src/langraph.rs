@@ -43,16 +43,6 @@ impl Language {
     }
 }
 
-impl LanguageInfluences {
-    pub fn influenced_by(&self) -> &[Language] {
-        &self.influenced_by
-    }
-
-    pub fn influenced(&self) -> &[Language] {
-        &self.influenced
-    }
-}
-
 use std::io;
 
 /// pretty prints a language and its influences, in the following format:
@@ -75,7 +65,7 @@ pub fn pretty_print<W: io::Write>(
         w,
         "   {}",
         influences
-            .influenced_by()
+            .influenced_by
             .iter()
             .map(|l| l.name())
             .collect::<Vec<_>>()
@@ -86,7 +76,7 @@ pub fn pretty_print<W: io::Write>(
         w,
         "   {}",
         influences
-            .influenced()
+            .influenced
             .iter()
             .map(|l| l.name())
             .collect::<Vec<_>>()
