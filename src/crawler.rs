@@ -32,7 +32,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::Hash,
     iter,
     sync::{
         Arc,
@@ -169,7 +168,7 @@ impl Crawler {
             .unwrap_or(false)
     }
 
-    pub fn graph(&self) -> DiGraph<PageRef, ()> {
+    pub fn graph(&self) -> DiGraph<PageRef, &str> {
         let mut g = DiGraph::new();
         let mut page_to_idx: HashMap<&PageRef, Option<NodeIndex>> = HashMap::from_iter(
             self.crawled

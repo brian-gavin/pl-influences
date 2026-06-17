@@ -1,6 +1,6 @@
 use std::env;
 
-use petgraph::dot::Dot;
+use petgraph::dot::{Config, Dot, RankDir};
 use pl_family_tree::{Crawler, PageRef};
 
 const HREF_RS: &str = "/wiki/Rust_(programming_language)";
@@ -26,7 +26,15 @@ fn main() {
             let root = PageRef::new_root("Rust".to_string(), HREF_RS.to_string());
             crawler.crawl_from(root);
             let g = crawler.graph();
-            println!("{:?}", Dot::new(&g));
+            println!(
+                "{}",
+                Dot::with_attr_getters(
+                    &g,
+                    &[Config::EdgeNoLabel, Config::RankDir(RankDir::LR)],
+                    &|_, _| Default::default(),
+                    &|_, (_, n)| format!(r#"URL="{}{}""#, "https://en.wikipedia.org", n.href()),
+                )
+            );
         }
         None => {
             let crawler = Crawler::new().expect("error creating client");
