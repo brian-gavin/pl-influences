@@ -41,21 +41,18 @@ use std::{
 };
 
 use log::{debug, info};
-use reqwest::{
-    StatusCode,
-    blocking::{Client, ClientBuilder, Request, Response},
-};
 use scraper::{Element, ElementRef, Html, Selector};
 use threadpool::ThreadPool;
 
 use crate::{
+    client::Client,
     langraph::{LangSet, Language, LanguageInfluences},
     pretty_print,
     token_bucket::TokenBucket,
 };
 
-const USER_AGENT: &str = "PLFTBot/0.1 (https://github.com/brian-gavin/pl-family-tree/; bgavin1996@gmail.com) pl-family-tree/0.1 reqwest/0.13.4";
 const WIKI_URL: &str = "https://en.wikipedia.org";
+
 /// This size obeys Website Rule 3 by keeping average requests per second below 20.
 const TOKEN_BUCKET_SIZE: u32 = 20;
 /// This size obeys Website Rule 3 by keeping concurrent requests below 10.
@@ -63,7 +60,7 @@ const THREAD_POOL_SIZE: usize = 10;
 
 pub struct Crawler {
     pool: ThreadPool,
-    client: Arc<CrawlerClient>,
+    client: Arc<Client>,
     crawled: LangSet,
 
     // degree_limit is used for a debugging mode, to spawn a crawler that only crawls
@@ -90,23 +87,27 @@ impl Crawler {
         Crawler::make(Some(limit))
     }
 
-    fn make(limit: Option<usize>) -> reqwest::Result<Crawler> {
-        let client = ClientBuilder::new().user_agent(USER_AGENT).build()?;
+    fn make(degree_limit: Option<usize>) -> reqwest::Result<Crawler> {
         Ok(Crawler {
             pool: ThreadPool::new(THREAD_POOL_SIZE),
-            client: Arc::new(CrawlerClient {
-                client,
-                token_bucket: TokenBucket::new(TOKEN_BUCKET_SIZE),
-            }),
+            client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
             crawled: LangSet::new(),
-            degree_limit: limit,
+            degree_limit,
             count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    pub fn start_with_root(&mut self, lang: Language) {
+    pub fn start_with_root(&mut self, root: Language) {
+        self.crawl_loop(LanguagePage {
+            degree: 0,
+            lang: root,
+        });
+        info!("crawled {} pages.", self.crawled.len());
+    }
+
+    fn crawl_loop(&mut self, root_page: LanguagePage) {
         let (tx, rx) = mpsc::channel();
-        tx.send(LanguagePage { degree: 0, lang }).unwrap();
+        tx.send(root_page).unwrap();
         loop {
             let Ok(page) = rx.recv_timeout(Duration::from_secs(5)) else {
                 info!("hit recv timeout. check pool is still active.");
@@ -114,10 +115,10 @@ impl Crawler {
                     info!("pool inactive. exit.");
                     return;
                 }
-                info!("pool working.");
+                info!("pool active.");
                 continue;
             };
-            info!("rx: {}", page.lang.href());
+            debug!("rx: {}", page.lang.href());
             if self.crawled.contains(&page.lang) {
                 debug!("skip {}: already crawled.", page.lang.href());
                 continue;
@@ -127,6 +128,7 @@ impl Crawler {
                 debug!("{}: past degree limit of {}", page.lang.href(), page.degree);
                 continue;
             }
+            info!("crawl: {}", page.lang.href());
             let worker = CrawlerWorker {
                 tx: tx.clone(),
                 page,
@@ -139,7 +141,18 @@ impl Crawler {
     }
 
     pub fn fetch(&self, lang: &Language) -> reqwest::Result<LanguageInfluences> {
-        self.client.fetch(lang)
+        let (tx, _) = mpsc::channel();
+        let worker = CrawlerWorker {
+            tx: tx.clone(),
+            page: LanguagePage {
+                degree: 0,
+                lang: lang.clone(),
+            },
+            client: self.client.clone(),
+            count: self.count.clone(),
+            // limit: self.degree_limit,
+        };
+        worker.fetch()
     }
 }
 
@@ -152,7 +165,7 @@ impl Drop for Crawler {
 struct CrawlerWorker {
     tx: mpsc::Sender<LanguagePage>,
     page: LanguagePage,
-    client: Arc<CrawlerClient>,
+    client: Arc<Client>,
     count: Arc<AtomicUsize>,
     // limit: Option<usize>,
 }
@@ -160,7 +173,7 @@ struct CrawlerWorker {
 impl CrawlerWorker {
     fn work(self) {
         debug!("spawn a thread for {}", self.page.lang.href());
-        if let Ok(influences) = self.client.fetch(&self.page.lang) {
+        if let Ok(influences) = self.fetch() {
             pretty_print(std::io::stdout().lock(), &self.page.lang, &influences).unwrap();
             self.count.fetch_add(1, SeqCst);
             for lang in iter::chain(
@@ -178,19 +191,12 @@ impl CrawlerWorker {
             }
         }
     }
-}
 
-struct CrawlerClient {
-    client: Client,
-    token_bucket: TokenBucket,
-}
-
-impl CrawlerClient {
-    fn fetch(&self, lang: &Language) -> reqwest::Result<LanguageInfluences> {
-        let url = url(lang.href());
+    fn fetch(&self) -> reqwest::Result<LanguageInfluences> {
+        let url = url(self.page.lang.href());
         debug!("fetching {}", url);
         let req = self.client.get(&url).build()?;
-        let res = self.execute(req)?;
+        let res = self.client.execute(req)?;
         debug!("res {}: {}", res.url(), res.status());
         let doc = Html::parse_document(&res.text()?);
 
@@ -213,17 +219,6 @@ impl CrawlerClient {
             influenced_by,
             influenced,
         })
-    }
-
-    fn execute(&self, req: Request) -> reqwest::Result<Response> {
-        loop {
-            self.token_bucket.consume_token();
-            let res = self.client.execute(req)?;
-            match res.status() {
-                StatusCode::TOO_MANY_REQUESTS => todo!("got throttled. sorry!"),
-                _ => return Ok(res),
-            }
-        }
     }
 }
 

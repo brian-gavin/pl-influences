@@ -1,3 +1,4 @@
+mod client;
 mod crawler;
 mod langraph;
 mod token_bucket;

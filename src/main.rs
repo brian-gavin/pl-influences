@@ -5,7 +5,7 @@ use pl_family_tree::{Crawler, Language, pretty_print};
 const HREF_RS: &str = "/wiki/Rust_(programming_language)";
 const HREF_C: &str = "/wiki/C_(programming_language)";
 
-const VAR_LIMIT: &str = "PLFT_CRAWLER_LIMIT";
+const VAR_LIMIT: &str = "PLFT_CRAWLER_DEGREE_LIMIT";
 
 fn main() {
     env_logger::init();
