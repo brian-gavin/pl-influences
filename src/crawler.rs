@@ -37,6 +37,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
+    time::Duration,
 };
 
 use log::{debug, info};
@@ -65,9 +66,15 @@ pub struct Crawler {
     client: Arc<CrawlerClient>,
     crawled: LangSet,
 
-    // limit is used for a debugging mode, to spawn a crawler that only crawls a limited amount of times.
-    limit: Option<usize>,
+    // degree_limit is used for a debugging mode, to spawn a crawler that only crawls
+    // up to limit degrees away from the root page.
+    degree_limit: Option<usize>,
     count: Arc<AtomicUsize>,
+}
+
+struct LanguagePage {
+    degree: usize,
+    lang: Language,
 }
 
 fn url(href: &str) -> String {
@@ -92,31 +99,40 @@ impl Crawler {
                 token_bucket: TokenBucket::new(TOKEN_BUCKET_SIZE),
             }),
             crawled: LangSet::new(),
-            limit,
+            degree_limit: limit,
             count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub fn start_with_root(&mut self, lang: Language) {
         let (tx, rx) = mpsc::channel();
-        tx.send(lang).unwrap();
-        for lang in rx.iter() {
-            info!("rx: {}", lang.href());
-            if limit_reached(self.limit, self.count.load(SeqCst)) {
-                info!("main thread exiting: limit reached.");
-                return;
-            }
-            if self.crawled.contains(&lang) {
-                debug!("skip {}", lang.href());
+        tx.send(LanguagePage { degree: 0, lang }).unwrap();
+        loop {
+            let Ok(page) = rx.recv_timeout(Duration::from_secs(5)) else {
+                info!("hit recv timeout. check pool is still active.");
+                if self.pool.active_count() == 0 {
+                    info!("pool inactive. exit.");
+                    return;
+                }
+                info!("pool working.");
+                continue;
+            };
+            info!("rx: {}", page.lang.href());
+            if self.crawled.contains(&page.lang) {
+                debug!("skip {}: already crawled.", page.lang.href());
                 continue;
             }
-            self.crawled.insert(lang.clone());
+            self.crawled.insert(page.lang.clone());
+            if limit_reached(self.degree_limit, page.degree) {
+                debug!("{}: past degree limit of {}", page.lang.href(), page.degree);
+                continue;
+            }
             let worker = CrawlerWorker {
                 tx: tx.clone(),
-                lang: lang,
+                page,
                 client: self.client.clone(),
                 count: self.count.clone(),
-                limit: self.limit,
+                // limit: self.degree_limit,
             };
             self.pool.execute(move || worker.work())
         }
@@ -134,32 +150,28 @@ impl Drop for Crawler {
 }
 
 struct CrawlerWorker {
-    tx: mpsc::Sender<Language>,
-    lang: Language,
+    tx: mpsc::Sender<LanguagePage>,
+    page: LanguagePage,
     client: Arc<CrawlerClient>,
     count: Arc<AtomicUsize>,
-    limit: Option<usize>,
+    // limit: Option<usize>,
 }
 
 impl CrawlerWorker {
-    fn work(&self) {
-        debug!("spawn a thread for {}", self.lang.href());
-        if limit_reached(self.limit, self.count.load(SeqCst)) {
-            info!("worker exiting: limit reached.");
-            return;
-        }
-        if let Ok(influences) = self.client.fetch(&self.lang) {
-            pretty_print(std::io::stdout().lock(), &self.lang, &influences).unwrap();
-            if limit_reached(self.limit, self.count.fetch_add(1, SeqCst)) {
-                info!("worker exiting: limit reached.");
-                return;
-            }
+    fn work(self) {
+        debug!("spawn a thread for {}", self.page.lang.href());
+        if let Ok(influences) = self.client.fetch(&self.page.lang) {
+            pretty_print(std::io::stdout().lock(), &self.page.lang, &influences).unwrap();
+            self.count.fetch_add(1, SeqCst);
             for lang in iter::chain(
                 influences.influenced.into_iter(),
                 influences.influenced_by.into_iter(),
             ) {
                 debug!("fetcher: send {}", lang.href());
-                if let Err(e) = self.tx.send(lang) {
+                if let Err(e) = self.tx.send(LanguagePage {
+                    degree: self.page.degree + 1,
+                    lang,
+                }) {
                     info!("crawler worker exiting: send failed: {}", e);
                     return;
                 };
