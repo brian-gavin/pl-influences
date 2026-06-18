@@ -44,6 +44,7 @@ use std::{
     time::Duration,
 };
 
+use itertools::Itertools;
 use log::{debug, info, trace, warn};
 use petgraph::graph::{DiGraph, NodeIndex};
 use scraper::{Element, ElementRef, Html, Selector};
@@ -170,7 +171,7 @@ impl Crawler {
 
     pub fn graph(&self) -> DiGraph<PageRef, &str> {
         let mut g = DiGraph::new();
-        let mut page_to_idx: HashMap<&PageRef, Option<NodeIndex>> = HashMap::from_iter(
+        let page_to_idx: HashMap<&PageRef, NodeIndex> = HashMap::from_iter(
             self.crawled
                 .iter()
                 .flat_map(|crawled| {
@@ -182,27 +183,25 @@ impl Crawler {
                             .chain(crawled.influenced_by().iter()),
                     )
                 })
-                .map(|page| (page, None)),
+                .unique()
+                .map(|page| (page, g.add_node(page.clone()))),
         );
-        page_to_idx.iter_mut().for_each(|(page, idx)| {
-            *idx = Some(g.add_node((*page).clone()));
-        });
         // map the crawled page to edges in the influenced-by graph
         // A -> B if A influnced B.
-        // So, for page A with influenced(B) and influenced_by(D),
-        // we will map to (A, B), (D, A)
+        // So, for page A with influenced(B, C) and influenced_by(D),
+        // we will map to (A, B), (A,C), (D, A)
         g.extend_with_edges(self.crawled.iter().flat_map(|crawled| {
             iter::chain(
                 crawled.influenced().iter().map(|influenced| {
                     (
-                        page_to_idx.get(crawled.page_ref()).unwrap().unwrap(),
-                        page_to_idx.get(influenced).unwrap().unwrap(),
+                        *page_to_idx.get(crawled.page_ref()).unwrap(),
+                        *page_to_idx.get(influenced).unwrap(),
                     )
                 }),
                 crawled.influenced_by().iter().map(|influenced_by| {
                     (
-                        page_to_idx.get(influenced_by).unwrap().unwrap(),
-                        page_to_idx.get(crawled.page_ref()).unwrap().unwrap(),
+                        *page_to_idx.get(influenced_by).unwrap(),
+                        *page_to_idx.get(crawled.page_ref()).unwrap(),
                     )
                 }),
             )
