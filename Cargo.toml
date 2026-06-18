@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crossbeam = "0.8.4"
 env_logger = "0.11.10"
 iddqd = "0.4.4"
 itertools = "0.15.0"
@@ -11,4 +12,3 @@ log = "0.4.32"
 petgraph = "0.8.3"
 reqwest = { version= "0.13.4", features = ["blocking", "gzip"] }
 scraper = "0.27.0"
-threadpool = "1.8.1"

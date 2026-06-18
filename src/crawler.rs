@@ -39,16 +39,15 @@ use std::{
             AtomicUsize,
             Ordering::{Acquire, SeqCst},
         },
-        mpsc,
     },
-    time::Duration,
+    thread,
 };
 
+use crossbeam::channel;
 use itertools::Itertools;
-use log::{debug, info, trace, warn};
+use log::{debug, error, info, trace, warn};
 use petgraph::graph::{DiGraph, NodeIndex};
 use scraper::{Element, ElementRef, Html, Selector};
-use threadpool::ThreadPool;
 
 use crate::{
     client::Client,
@@ -61,10 +60,9 @@ const WIKI_URL: &str = "https://en.wikipedia.org";
 /// This size obeys Website Rule 3 by keeping average requests per second below 20.
 const TOKEN_BUCKET_SIZE: u32 = 20;
 /// This size obeys Website Rule 3 by keeping concurrent requests below 10.
-const THREAD_POOL_SIZE: usize = 10;
+const N_THREADS: usize = 10;
 
 pub struct Crawler {
-    pool: ThreadPool,
     client: Arc<Client>,
 
     pending: HashSet<String>,
@@ -91,7 +89,6 @@ impl Crawler {
 
     fn make(degree_limit: Option<usize>) -> reqwest::Result<Crawler> {
         Ok(Crawler {
-            pool: ThreadPool::new(THREAD_POOL_SIZE),
             client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
             pending: HashSet::new(),
             crawled: iddqd::IdHashMap::new(),
@@ -101,55 +98,101 @@ impl Crawler {
     }
 
     pub fn crawl_from(&mut self, root: PageRef) {
-        self.crawl_loop(root);
+        let (handles, tx_ref, rx_crawled) = self.start_workers();
+        tx_ref.send(root).unwrap();
+        self.crawl_loop(tx_ref, rx_crawled);
         info!(
-            "crawled {} pages (in {} requests).",
+            "crawled {} pages (in {} requests)",
             self.crawled.len(),
             self.count.load(Acquire)
         );
+        info!("joining workers");
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().err())
+            .for_each(|e| {
+                error!("worker panic: {:?}", e);
+            });
     }
 
-    fn crawl_loop(&mut self, root_page: PageRef) {
-        let (tx, rx) = mpsc::channel();
-        self.worker().work(tx.clone(), root_page);
-        loop {
-            let Ok(crawled) = rx.recv_timeout(Duration::from_secs(5)) else {
-                info!("hit recv timeout. check pool is still active.");
-                if self.pool.active_count() == 0 {
-                    info!("pool inactive. exit.");
-                    return;
-                }
-                info!("pool active.");
-                continue;
-            };
-            self.pending.remove(crawled.href());
-            if let Err(dup) = self.crawled.insert_unique(crawled.clone()) {
-                warn!(
-                    "received crawled page {}, but it was already in the set.",
-                    dup.new_item().href()
-                );
-            }
+    fn crawl_loop(
+        &mut self,
+        tx_ref: channel::Sender<PageRef>,
+        rx_crawled: channel::Receiver<CrawledPage>,
+    ) {
+        info!("starting crawl loop");
+        for crawled in rx_crawled.iter() {
+            self.process_crawled_page(&crawled);
+            let mut n_sent = 0;
             for page in crawled.pages_to_crawl() {
-                debug!("rx: {}", page.href());
-                if self.crawled.contains_key(page.href()) {
-                    debug!("skip {}: already crawled.", page.href());
-                    continue;
-                }
-                if self.pending.contains(page.href()) {
-                    debug!("skip {}: pending.", page.href());
-                    continue;
-                }
-                if self.exceeds_limit(page.degree()) {
-                    debug!("{}: degree {} past limit.", page.href(), page.degree());
+                if self.should_skip_page(&page) {
                     continue;
                 }
                 info!("crawl: {}", page.href());
                 self.pending.insert(page.href().to_string());
-                let worker = self.worker();
-                let tx = tx.clone();
-                self.pool.execute(move || worker.work(tx, page))
+                if let Err(_) = tx_ref.send(page) {
+                    info!("crawler tx error. exiting");
+                    return;
+                }
+                n_sent += 1;
+            }
+            if n_sent == 0 {
+                break;
             }
         }
+        info!("nothing left to crawl. close tx and wait for fetches to finish");
+        drop(tx_ref);
+        for crawled in rx_crawled.iter() {
+            self.process_crawled_page(&crawled);
+        }
+        info!("done processing crawled pages");
+    }
+
+    fn process_crawled_page(&mut self, crawled: &CrawledPage) {
+        self.pending.remove(crawled.href());
+        if let Err(dup) = self.crawled.insert_unique(crawled.clone()) {
+            warn!(
+                "received crawled page {}, but it was already in the set",
+                dup.new_item().href()
+            );
+        }
+    }
+
+    fn should_skip_page(&self, page: &PageRef) -> bool {
+        if self.crawled.contains_key(page.href()) {
+            debug!("skip {}: already crawled", page.href());
+            return true;
+        }
+        if self.pending.contains(page.href()) {
+            debug!("skip {}: pending", page.href());
+            return true;
+        }
+        if self.exceeds_limit(page.degree()) {
+            debug!("{}: degree {} past limit", page.href(), page.degree());
+            return true;
+        }
+        false
+    }
+
+    fn start_workers(
+        &self,
+    ) -> (
+        Vec<thread::JoinHandle<()>>,
+        channel::Sender<PageRef>,
+        channel::Receiver<CrawledPage>,
+    ) {
+        info!("starting workers");
+        let (tx_ref, rx_ref) = channel::unbounded();
+        let (tx_crawled, rx_crawled) = channel::unbounded();
+        let v = (0..N_THREADS)
+            .map(|_| {
+                let tx_crawled = tx_crawled.clone();
+                let rx_ref = rx_ref.clone();
+                let w = self.worker();
+                thread::spawn(move || w.work(tx_crawled, rx_ref))
+            })
+            .collect();
+        return (v, tx_ref, rx_crawled);
     }
 
     fn worker(&self) -> CrawlerWorker {
@@ -210,28 +253,25 @@ impl Crawler {
     }
 }
 
-impl Drop for Crawler {
-    fn drop(&mut self) {
-        self.pool.join();
-    }
-}
-
 struct CrawlerWorker {
     client: Arc<Client>,
     count: Arc<AtomicUsize>,
 }
 
 impl CrawlerWorker {
-    fn work(self, tx: mpsc::Sender<CrawledPage>, page: PageRef) {
-        debug!("spawn a thread for {}", page.href());
-        if let Ok(crawled) = self.fetch(&page) {
-            trace!("fetched: {:?}", &crawled);
-            self.count.fetch_add(1, SeqCst);
-            if let Err(e) = tx.send(crawled) {
-                info!("crawler worker exiting: send failed: {}", e);
-                return;
-            };
+    fn work(self, tx: channel::Sender<CrawledPage>, rx: channel::Receiver<PageRef>) {
+        debug!("spawn a thread");
+        for page in rx.iter() {
+            if let Ok(crawled) = self.fetch(&page) {
+                trace!("fetched: {:?}", &crawled);
+                self.count.fetch_add(1, SeqCst);
+                if let Err(_) = tx.send(crawled) {
+                    info!("crawler worker exiting: tx closed");
+                    return;
+                };
+            }
         }
+        info!("crawler worker exiting: rx closed");
     }
 
     fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
