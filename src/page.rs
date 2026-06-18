@@ -3,7 +3,7 @@ use scraper::ElementRef;
 use std::fmt::Display;
 
 /// PageRef represents a reference to a page, parsed from <a></a> elements.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PageRef {
     name: String,
     href: String,
