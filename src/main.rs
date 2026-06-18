@@ -5,6 +5,7 @@ use pl_family_tree::{Crawler, PageRef};
 
 const HREF_RS: &str = "/wiki/Rust_(programming_language)";
 const HREF_C: &str = "/wiki/C_(programming_language)";
+const HREF_HS: &str = "/wiki/Haskell";
 
 const VAR_LIMIT: &str = "PLFT_CRAWLER_DEGREE_LIMIT";
 
@@ -44,7 +45,7 @@ fn main() {
 }
 
 fn demo(crawler: Crawler) {
-    for (name, href) in [("Rust", HREF_RS), ("C", HREF_C)] {
+    for (name, href) in [("Rust", HREF_RS), ("C", HREF_C), ("Haskell", HREF_HS)] {
         let lang = PageRef::new_root(name.to_string(), href.to_string());
         let influences = crawler
             .fetch(&lang)

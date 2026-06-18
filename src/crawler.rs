@@ -41,6 +41,7 @@ use std::{
         },
     },
     thread,
+    time::Duration,
 };
 
 use crossbeam::channel;
@@ -121,7 +122,11 @@ impl Crawler {
         rx_crawled: channel::Receiver<CrawledPage>,
     ) {
         info!("starting crawl loop");
-        for crawled in rx_crawled.iter() {
+        loop {
+            let Ok(crawled) = rx_crawled.recv_timeout(Duration::from_millis(2500)) else {
+                warn!("hit crawler receive timeout, exiting loop");
+                break;
+            };
             self.process_crawled_page(&crawled);
             let mut n_sent = 0;
             for page in crawled.pages_to_crawl() {
@@ -131,7 +136,7 @@ impl Crawler {
                 info!("crawl: {}", page.href());
                 self.pending.insert(page.href().to_string());
                 if let Err(_) = tx_ref.send(page) {
-                    info!("crawler tx error. exiting");
+                    error!("crawler tx error, exiting loop");
                     return;
                 }
                 n_sent += 1;
@@ -140,7 +145,7 @@ impl Crawler {
                 break;
             }
         }
-        info!("nothing left to crawl. close tx and wait for fetches to finish");
+        info!("nothing left to crawl, close tx and wait for fetches to finish");
         drop(tx_ref);
         for crawled in rx_crawled.iter() {
             self.process_crawled_page(&crawled);
@@ -262,13 +267,16 @@ impl CrawlerWorker {
     fn work(self, tx: channel::Sender<CrawledPage>, rx: channel::Receiver<PageRef>) {
         debug!("spawn a thread");
         for page in rx.iter() {
-            if let Ok(crawled) = self.fetch(&page) {
-                trace!("fetched: {:?}", &crawled);
-                self.count.fetch_add(1, SeqCst);
-                if let Err(_) = tx.send(crawled) {
-                    info!("crawler worker exiting: tx closed");
-                    return;
-                };
+            match self.fetch(&page) {
+                Ok(crawled) => {
+                    trace!("fetched: {:?}", &crawled);
+                    self.count.fetch_add(1, SeqCst);
+                    if let Err(_) = tx.send(crawled) {
+                        info!("crawler worker exiting: tx closed");
+                        return;
+                    };
+                }
+                Err(e) => error!("fetching {}: {}", page.href(), e),
             }
         }
         info!("crawler worker exiting: rx closed");
