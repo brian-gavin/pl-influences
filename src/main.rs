@@ -1,6 +1,5 @@
 use std::env;
 
-use petgraph::dot::{Config, Dot, RankDir};
 use pl_family_tree::{Crawler, PageRef};
 
 const VAR_LIMIT: &str = "PLFT_CRAWLER_DEGREE_LIMIT";
@@ -23,15 +22,7 @@ fn main() {
             let root = PageRef::new_root("Rust".to_string(), HREF_RS.to_string());
             crawler.crawl_from(root);
             let g = crawler.graph();
-            println!(
-                "{}",
-                Dot::with_attr_getters(
-                    &g,
-                    &[Config::EdgeNoLabel, Config::RankDir(RankDir::LR)],
-                    &|_, _| Default::default(),
-                    &|_, (_, n)| format!(r#"URL="{}{}""#, "https://en.wikipedia.org", n.href()),
-                )
-            );
+            println!("{}", g.dot());
         }
         None => {
             let crawler = Crawler::new().expect("error creating client");

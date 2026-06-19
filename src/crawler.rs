@@ -31,8 +31,7 @@
 //! oldId or curid parameters, and only use the /wiki/Title format URLs.
 
 use std::{
-    collections::{HashMap, HashSet},
-    iter,
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{
@@ -45,13 +44,12 @@ use std::{
 };
 
 use crossbeam::channel;
-use itertools::Itertools;
 use log::{debug, error, info, trace, warn};
-use petgraph::graph::{DiGraph, NodeIndex};
 use scraper::{Element, ElementRef, Html, Selector};
 
 use crate::{
     client::Client,
+    graph::Graph,
     page::{CrawledPage, PageRef},
     token_bucket::TokenBucket,
 };
@@ -228,44 +226,8 @@ impl Crawler {
             .unwrap_or(false)
     }
 
-    pub fn graph(&self) -> DiGraph<PageRef, &str> {
-        let mut g = DiGraph::new();
-        let page_to_idx: HashMap<&str, NodeIndex> = HashMap::from_iter(
-            self.crawled
-                .iter()
-                .flat_map(|crawled| {
-                    iter::chain(
-                        iter::once(crawled.page_ref()),
-                        crawled
-                            .influenced()
-                            .iter()
-                            .chain(crawled.influenced_by().iter()),
-                    )
-                })
-                .unique_by(|p| p.href())
-                .map(|page| (page.href(), g.add_node(page.clone()))),
-        );
-        // map the crawled page to edges in the influenced-by graph
-        // A -> B if A influnced B.
-        // So, for page A with influenced(B, C) and influenced_by(D),
-        // we will map to (A, B), (A,C), (D, A)
-        g.extend_with_edges(self.crawled.iter().flat_map(|crawled| {
-            iter::chain(
-                crawled.influenced().iter().map(|influenced| {
-                    (
-                        *page_to_idx.get(crawled.href()).unwrap(),
-                        *page_to_idx.get(influenced.href()).unwrap(),
-                    )
-                }),
-                crawled.influenced_by().iter().map(|influenced_by| {
-                    (
-                        *page_to_idx.get(influenced_by.href()).unwrap(),
-                        *page_to_idx.get(crawled.href()).unwrap(),
-                    )
-                }),
-            )
-        }));
-        g
+    pub fn graph(&self) -> Graph {
+        Graph::build(&self.crawled)
     }
 }
 
