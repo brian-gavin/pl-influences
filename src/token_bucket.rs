@@ -75,10 +75,15 @@ impl Tokens {
 
     fn consume(&self) {
         let mut tokens = self.tokens.lock().expect("poison");
+        // wait until there is an available token to consume.
         while *tokens == 0 {
             tokens = self.tokens_cvar.wait(tokens).expect("poison");
         }
         *tokens -= 1;
+        // notify another on the way out that there's an available token.
+        if *tokens > 0 {
+            self.tokens_cvar.notify_one();
+        }
     }
 }
 

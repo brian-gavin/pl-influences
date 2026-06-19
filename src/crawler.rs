@@ -99,7 +99,7 @@ impl Crawler {
     }
 
     pub fn crawl_from(&mut self, root: PageRef) {
-        let (handles, tx_ref, rx_crawled) = self.start_workers();
+        let (handles, tx_ref, rx_crawled) = self.start_fetchers();
         tx_ref.send(root).unwrap();
         self.crawl_loop(tx_ref, rx_crawled);
         info!(
@@ -107,47 +107,58 @@ impl Crawler {
             self.crawled.len(),
             self.count.load(Acquire)
         );
-        info!("joining workers");
+        info!("joining fetchers");
         handles
             .into_iter()
             .filter_map(|h| h.join().err())
             .for_each(|e| {
-                error!("worker panic: {:?}", e);
+                error!("fetcher panic: {:?}", e);
             });
     }
 
     fn crawl_loop(
         &mut self,
         tx_ref: channel::Sender<PageRef>,
-        rx_crawled: channel::Receiver<CrawledPage>,
+        rx_crawled: channel::Receiver<reqwest::Result<CrawledPage>>,
     ) {
         info!("starting crawl loop");
         loop {
-            let Ok(crawled) = rx_crawled.recv_timeout(Duration::from_millis(2500)) else {
-                warn!("hit crawler receive timeout, exiting loop");
-                break;
+            let crawled = match rx_crawled.recv_timeout(Duration::from_millis(2000)) {
+                Err(_) => {
+                    warn!("hit crawler receive timeout, exiting loop");
+                    break;
+                }
+                Ok(Err(e)) => {
+                    error!("request error {}", e);
+                    continue;
+                }
+                Ok(Ok(crawled)) => crawled,
             };
             self.process_crawled_page(&crawled);
-            let mut n_sent = 0;
             for page in crawled.pages_to_crawl() {
+                trace!("checking page to crawl: {:?}", page);
                 if self.should_skip_page(&page) {
                     continue;
                 }
-                info!("crawl: {}", page.href());
-                self.pending.insert(page.href().to_string());
+                let href = page.href().to_string();
+                info!("crawl: {}", href);
                 if let Err(_) = tx_ref.send(page) {
                     error!("crawler tx error, exiting loop");
-                    return;
+                    break;
                 }
-                n_sent += 1;
-            }
-            if n_sent == 0 {
-                break;
+                self.pending.insert(href);
             }
         }
         info!("nothing left to crawl, close tx and wait for fetches to finish");
         drop(tx_ref);
         for crawled in rx_crawled.iter() {
+            let crawled = match crawled {
+                Err(e) => {
+                    error!("request error {}", e);
+                    continue;
+                }
+                Ok(crawled) => crawled,
+            };
             self.process_crawled_page(&crawled);
         }
         info!("done processing crawled pages");
@@ -173,42 +184,42 @@ impl Crawler {
             return true;
         }
         if self.exceeds_limit(page.degree()) {
-            debug!("{}: degree {} past limit", page.href(), page.degree());
+            debug!("skip {}: degree {} past limit", page.href(), page.degree());
             return true;
         }
         false
     }
 
-    fn start_workers(
+    fn start_fetchers(
         &self,
     ) -> (
         Vec<thread::JoinHandle<()>>,
         channel::Sender<PageRef>,
-        channel::Receiver<CrawledPage>,
+        channel::Receiver<reqwest::Result<CrawledPage>>,
     ) {
-        info!("starting workers");
+        info!("starting fetchers");
         let (tx_ref, rx_ref) = channel::unbounded();
         let (tx_crawled, rx_crawled) = channel::unbounded();
         let v = (0..N_THREADS)
             .map(|_| {
                 let tx_crawled = tx_crawled.clone();
                 let rx_ref = rx_ref.clone();
-                let w = self.worker();
-                thread::spawn(move || w.work(tx_crawled, rx_ref))
+                let f = self.fetcher();
+                thread::spawn(move || f.fetch_loop(tx_crawled, rx_ref))
             })
             .collect();
         return (v, tx_ref, rx_crawled);
     }
 
-    fn worker(&self) -> CrawlerWorker {
-        CrawlerWorker {
+    fn fetcher(&self) -> Fetcher {
+        Fetcher {
             client: self.client.clone(),
             count: self.count.clone(),
         }
     }
 
     pub fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
-        self.worker().fetch(page)
+        self.fetcher().fetch(page)
     }
 
     fn exceeds_limit(&self, degree: usize) -> bool {
@@ -258,28 +269,29 @@ impl Crawler {
     }
 }
 
-struct CrawlerWorker {
+struct Fetcher {
     client: Arc<Client>,
     count: Arc<AtomicUsize>,
 }
 
-impl CrawlerWorker {
-    fn work(self, tx: channel::Sender<CrawledPage>, rx: channel::Receiver<PageRef>) {
+impl Fetcher {
+    fn fetch_loop(
+        self,
+        tx: channel::Sender<reqwest::Result<CrawledPage>>,
+        rx: channel::Receiver<PageRef>,
+    ) {
         debug!("spawn a thread");
         for page in rx.iter() {
-            match self.fetch(&page) {
-                Ok(crawled) => {
-                    trace!("fetched: {:?}", &crawled);
-                    self.count.fetch_add(1, SeqCst);
-                    if let Err(_) = tx.send(crawled) {
-                        info!("crawler worker exiting: tx closed");
-                        return;
-                    };
-                }
-                Err(e) => error!("fetching {}: {}", page.href(), e),
-            }
+            let crawled = self.fetch(&page).inspect(|crawled| {
+                trace!("fetched: {:?}", &crawled);
+                self.count.fetch_add(1, SeqCst);
+            });
+            if let Err(_) = tx.send(crawled) {
+                info!("fetcher exiting: tx closed");
+                return;
+            };
         }
-        info!("crawler worker exiting: rx closed");
+        info!("fetcher exiting: rx closed");
     }
 
     fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
