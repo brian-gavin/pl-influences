@@ -44,6 +44,7 @@ use std::{
 };
 
 use crossbeam::channel;
+use iddqd::IdHashMap;
 use log::{debug, error, info, trace, warn};
 use scraper::{Element, ElementRef, Html, Selector};
 
@@ -78,22 +79,29 @@ fn url(href: &str) -> String {
 }
 
 impl Crawler {
-    pub fn new() -> reqwest::Result<Crawler> {
-        Crawler::make(None)
+    pub fn default() -> reqwest::Result<Crawler> {
+        Crawler::make(None, None)
     }
 
-    pub fn new_with_limit(limit: usize) -> reqwest::Result<Crawler> {
-        Crawler::make(Some(limit))
+    pub fn new(limit: usize, crawled: Option<IdHashMap<CrawledPage>>) -> reqwest::Result<Crawler> {
+        Crawler::make(Some(limit), crawled)
     }
 
-    fn make(degree_limit: Option<usize>) -> reqwest::Result<Crawler> {
+    fn make(
+        degree_limit: Option<usize>,
+        crawled: Option<IdHashMap<CrawledPage>>,
+    ) -> reqwest::Result<Crawler> {
         Ok(Crawler {
             client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
             pending: HashSet::new(),
-            crawled: iddqd::IdHashMap::new(),
+            crawled: crawled.unwrap_or_else(|| iddqd::IdHashMap::new()),
             degree_limit,
             count: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn restore(&mut self, crawled: IdHashMap<CrawledPage>) {
+        self.crawled = crawled
     }
 
     pub fn crawl_from(&mut self, root: PageRef) {
@@ -224,6 +232,10 @@ impl Crawler {
         self.degree_limit
             .map(|limit| degree.ge(&limit))
             .unwrap_or(false)
+    }
+
+    pub fn save_crawled<W: std::io::Write>(&self, w: W) -> serde_json::error::Result<()> {
+        serde_json::to_writer(w, &self.crawled)
     }
 
     pub fn graph(&self) -> Graph {

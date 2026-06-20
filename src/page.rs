@@ -1,9 +1,10 @@
 use iddqd::id_upcast;
 use scraper::ElementRef;
+use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 
 /// PageRef represents a reference to a page, parsed from <a></a> elements.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PageRef {
     name: String,
     href: String,
@@ -48,7 +49,7 @@ impl Display for PageRef {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrawledPage {
     pref: PageRef,
     influenced_by: Vec<PageRef>,

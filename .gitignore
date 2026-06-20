@@ -2,3 +2,4 @@
 out.txt
 *.dot
 log
+*save*.json
