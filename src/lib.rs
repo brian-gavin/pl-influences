@@ -38,13 +38,25 @@ pub struct CrawlArgs {
     #[arg(short, long)]
     save: Option<PathBuf>,
 
-    /// Filename to load a crawled state.
+    /// Filename to optionally load a crawled state.
     #[arg(short, long)]
     restore: Option<PathBuf>,
 
     /// Page degrees-from-root limit.
     #[arg(short, long, default_value_t = 3)]
     limit: usize,
+
+    /// href of the page to begin crawling from.
+    #[arg(short, long, value_parser=parse_href, default_values_t = [HREF_RS.to_string()])]
+    from_root: Vec<String>,
+}
+
+fn parse_href(s: &str) -> Result<String, String> {
+    if s.starts_with("/wiki/") {
+        Ok(s.to_string())
+    } else {
+        Err(format!("root href '{}' must begin with '/wiki/'.", s))
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -64,17 +76,12 @@ pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
 }
 
 fn crawl(args: CrawlArgs) -> Result<(), Box<dyn Error>> {
-    // TODO: add a root page argument that is used to crawl from if both save and restore are given.
-    // Or perhaps, we will get new roots to begin the crawling from the edges of the restored graph.
-    // let restore: Option<iddqd::IdHashMap<CrawledPage>> = args
-    //     .restore
-    //     .map_or(Ok(None), |p| fs::read(p).map(Option::Some))?
-    //     .map_or(Ok(None), |v| serde_json::from_slice(&v))?;
-    // if restore.is_some() {
-    //     warn!("--restore flag is not yet implemeneted for crawl.");
-    // }
+    let restore: Option<iddqd::IdHashMap<CrawledPage>> = args
+        .restore
+        .map_or(Ok(None), |p| fs::read(p).map(Option::Some))?
+        .map_or(Ok(None), |v| serde_json::from_slice(&v))?;
 
-    let mut crawler = Crawler::new(args.limit, None)?;
+    let mut crawler = Crawler::new(args.limit, restore)?;
     let save = args.save.map_or(Ok(None), |p| {
         fs::OpenOptions::new()
             .write(true)
@@ -82,7 +89,7 @@ fn crawl(args: CrawlArgs) -> Result<(), Box<dyn Error>> {
             .open(p)
             .map(Option::Some)
     })?;
-    let root = PageRef::new_root("Rust".to_string(), HREF_RS.to_string());
+    let root = PageRef::new_root("".to_string(), args.from_root[0].clone());
     crawler.crawl_from(root);
     if let Some(save) = save {
         crawler.save_crawled(save)?;
@@ -115,7 +122,7 @@ fn demo(crawler: Crawler) -> Result<(), Box<dyn Error>> {
     ];
     for (name, href) in INTERESTING_PAGES {
         let lang = PageRef::new_root(name.to_string(), href.to_string());
-        let crawled = crawler.fetch(&lang)?;
+        let crawled = crawler.fetch(lang)?;
         println!("{}", &crawled);
     }
     Ok(())

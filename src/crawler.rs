@@ -45,8 +45,9 @@ use std::{
 
 use crossbeam::channel;
 use iddqd::IdHashMap;
+use itertools::Itertools;
 use log::{debug, error, info, trace, warn};
-use scraper::{Element, ElementRef, Html, Selector};
+use scraper::{Element, ElementRef, Html, Selector, error::SelectorErrorKind};
 
 use crate::{
     client::Client,
@@ -64,6 +65,7 @@ const N_THREADS: usize = 10;
 
 pub struct Crawler {
     client: Arc<Client>,
+    parser: Arc<Parser>,
 
     pending: HashSet<String>,
     crawled: iddqd::IdHashMap<CrawledPage>,
@@ -93,6 +95,7 @@ impl Crawler {
     ) -> reqwest::Result<Crawler> {
         Ok(Crawler {
             client: Arc::new(Client::new(TokenBucket::new(TOKEN_BUCKET_SIZE))?),
+            parser: Arc::new(Parser::new().expect("error initializing parser")),
             pending: HashSet::new(),
             crawled: crawled.unwrap_or_else(|| iddqd::IdHashMap::new()),
             degree_limit,
@@ -189,7 +192,10 @@ impl Crawler {
             debug!("skip {}: pending", page.href());
             return true;
         }
-        if self.exceeds_limit(page.degree()) {
+        if self
+            .degree_limit
+            .is_some_and(|limit| page.degree().gt(&limit))
+        {
             debug!("skip {}: degree {} past limit", page.href(), page.degree());
             return true;
         }
@@ -221,17 +227,12 @@ impl Crawler {
         Fetcher {
             client: self.client.clone(),
             count: self.count.clone(),
+            parser: self.parser.clone(),
         }
     }
 
-    pub fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
+    pub fn fetch(&self, page: PageRef) -> reqwest::Result<CrawledPage> {
         self.fetcher().fetch(page)
-    }
-
-    fn exceeds_limit(&self, degree: usize) -> bool {
-        self.degree_limit
-            .map(|limit| degree.ge(&limit))
-            .unwrap_or(false)
     }
 
     pub fn save_crawled<W: std::io::Write>(&self, w: W) -> serde_json::error::Result<()> {
@@ -246,6 +247,7 @@ impl Crawler {
 struct Fetcher {
     client: Arc<Client>,
     count: Arc<AtomicUsize>,
+    parser: Arc<Parser>,
 }
 
 impl Fetcher {
@@ -256,7 +258,7 @@ impl Fetcher {
     ) {
         debug!("spawn a thread");
         for page in rx.iter() {
-            let crawled = self.fetch(&page).inspect(|crawled| {
+            let crawled = self.fetch(page).inspect(|crawled| {
                 trace!("fetched: {:?}", &crawled);
                 self.count.fetch_add(1, SeqCst);
             });
@@ -268,54 +270,80 @@ impl Fetcher {
         info!("fetcher exiting: rx closed");
     }
 
-    fn fetch(&self, page: &PageRef) -> reqwest::Result<CrawledPage> {
+    fn fetch(&self, page: PageRef) -> reqwest::Result<CrawledPage> {
         let url = url(page.href());
         debug!("fetching {}", url);
         let req = self.client.get(&url).build()?;
         let res = self.client.execute(req)?;
         debug!("res {}: {}", res.url(), res.status());
         let doc = Html::parse_document(&res.text()?);
+        Ok(self.parser.parse_crawled_page(page, doc))
+    }
+}
 
-        let sel_th = Selector::parse(".infobox-header").expect("error parsing selector");
-        let sel = Selector::parse("a").expect("error parsing selector");
+struct Parser {
+    sel_infobox_above: Selector,
+    sel_th: Selector,
+    sel_a: Selector,
+}
 
-        let mut influence_ths = select_influence_table_headers(&sel_th, &doc);
+impl Parser {
+    fn new<'a>() -> Result<Parser, SelectorErrorKind<'a>> {
+        Ok(Parser {
+            sel_infobox_above: Selector::parse(".infobox-above")?,
+            sel_th: Selector::parse(".infobox-header")?,
+            sel_a: Selector::parse("a")?,
+        })
+    }
+
+    fn parse_crawled_page(&self, mut page: PageRef, doc: Html) -> CrawledPage {
+        let mut influence_ths = self.select_influence_table_headers(&doc);
 
         let new_page_degree = page.degree() + 1;
         let influenced_by = influence_ths
             .next()
-            .and_then(|th| select_page_refs_from_th(new_page_degree, &sel, th))
+            .and_then(|th| self.select_page_refs_from_th(new_page_degree, th))
             .unwrap_or_default();
 
         let influenced = influence_ths
             .next()
-            .and_then(|th| select_page_refs_from_th(new_page_degree, &sel, th))
+            .and_then(|th| self.select_page_refs_from_th(new_page_degree, th))
             .unwrap_or_default();
 
-        Ok(CrawledPage::new(page.clone(), influenced_by, influenced))
+        let new_page_name = doc
+            .select(&self.sel_infobox_above)
+            .map(|el| el.text().join(""))
+            .next();
+
+        // prefer the crawled name over what was provided in the Influence sections, or from the command line.
+        debug!("infobox_above name: {:?}", new_page_name);
+        if let Some(new_name) = new_page_name {
+            page.name = new_name;
+        }
+        CrawledPage::new(page, influenced_by, influenced)
     }
-}
 
-fn select_influence_table_headers<'d, 's>(
-    sel_th: &'s Selector,
-    doc: &'d Html,
-) -> impl Iterator<Item = ElementRef<'d>> {
-    doc.select(&sel_th).filter(|el| {
-        let inner = el.inner_html();
-        inner == "Influenced by" || inner == "Influenced"
-    })
-}
-
-fn select_page_refs_from_th(
-    new_page_degree: usize,
-    sel: &Selector,
-    th: ElementRef<'_>,
-) -> Option<Vec<PageRef>> {
-    th.parent_element()
-        .and_then(|el| el.next_sibling_element())
-        .map(|el| {
-            el.select(&sel)
-                .filter_map(|el| PageRef::new_element(new_page_degree, el))
+    fn select_influence_table_headers<'d>(
+        &self,
+        doc: &'d Html,
+    ) -> impl Iterator<Item = ElementRef<'d>> {
+        doc.select(&self.sel_th).filter(|el| {
+            let inner = el.inner_html();
+            inner == "Influenced by" || inner == "Influenced"
         })
-        .map(|it| it.collect::<Vec<_>>())
+    }
+
+    fn select_page_refs_from_th(
+        &self,
+        new_page_degree: usize,
+        th: ElementRef<'_>,
+    ) -> Option<Vec<PageRef>> {
+        th.parent_element()
+            .and_then(|el| el.next_sibling_element())
+            .map(|el| {
+                el.select(&self.sel_a)
+                    .filter_map(|el| PageRef::new_element(new_page_degree, el))
+            })
+            .map(|it| it.collect::<Vec<_>>())
+    }
 }

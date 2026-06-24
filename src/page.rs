@@ -6,10 +6,10 @@ use std::fmt::Display;
 /// PageRef represents a reference to a page, parsed from <a></a> elements.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PageRef {
-    name: String,
-    href: String,
+    pub(crate) name: String,
+    pub(crate) href: String,
     // title: String,
-    degree: usize,
+    pub(crate) degree: usize,
 }
 
 impl PageRef {

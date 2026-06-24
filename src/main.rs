@@ -1,5 +1,5 @@
 use clap::Parser;
-use pl_family_tree::{Args, run};
+use pl_influences::{Args, run};
 
 fn main() {
     env_logger::init();
